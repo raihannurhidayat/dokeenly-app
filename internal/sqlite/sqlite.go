@@ -173,21 +173,64 @@ func (d *DB) TransactionFunc(ctx context.Context, fn func(tx *Tx) error) error {
 
 // splitSQLStatements memisahkan script SQL menjadi pernyataan tunggal karena
 // mygo/plugins/sqlite menolak multi-statement dalam satu pemanggilan Execute.
+// Mendukung blok CREATE TRIGGER ... BEGIN ... END; tanpa memecah ';' di dalam body trigger.
 func splitSQLStatements(src string) []string {
 	var (
-		stmts   []string
-		buf     strings.Builder
-		inQuote bool
-		inLine  bool
-		inBlock bool
+		stmts       []string
+		buf         strings.Builder
+		word        strings.Builder
+		inQuote     bool
+		inLine      bool
+		inBlock     bool
+		blockDepth  int
+		inTrigger   bool
+		sawBeginEnd bool
 	)
 
+	checkKeyword := func() {
+		if word.Len() == 0 {
+			return
+		}
+		kw := strings.ToUpper(word.String())
+		word.Reset()
+		switch kw {
+		case "TRIGGER":
+			upperBuf := strings.ToUpper(strings.TrimSpace(buf.String()))
+			if strings.HasPrefix(upperBuf, "CREATE") && blockDepth == 0 {
+				inTrigger = true
+			}
+		case "BEGIN":
+			if inTrigger {
+				blockDepth++
+			}
+		case "CASE":
+			if inTrigger && blockDepth > 0 {
+				blockDepth++
+			}
+		case "END":
+			if inTrigger && blockDepth > 0 {
+				blockDepth--
+				if blockDepth == 0 {
+					sawBeginEnd = true
+				}
+			}
+		}
+	}
+
 	flush := func() {
+		checkKeyword()
 		s := strings.TrimSpace(buf.String())
 		buf.Reset()
+		blockDepth = 0
+		inTrigger = false
+		sawBeginEnd = false
 		if s != "" {
 			stmts = append(stmts, s)
 		}
+	}
+
+	isIdentChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 	}
 
 	for i := 0; i < len(src); i++ {
@@ -225,21 +268,34 @@ func splitSQLStatements(src string) []string {
 		}
 
 		if ch == '-' && next == '-' {
+			checkKeyword()
 			inLine = true
 			i++
 			continue
 		}
 		if ch == '/' && next == '*' {
+			checkKeyword()
 			inBlock = true
 			i++
 			continue
 		}
 		if ch == '\'' {
+			checkKeyword()
 			inQuote = true
 			buf.WriteByte(ch)
 			continue
 		}
+		if isIdentChar(ch) {
+			word.WriteByte(ch)
+			buf.WriteByte(ch)
+			continue
+		}
+		checkKeyword()
 		if ch == ';' {
+			if inTrigger && !sawBeginEnd {
+				buf.WriteByte(ch)
+				continue
+			}
 			flush()
 			continue
 		}

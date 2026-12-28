@@ -22,6 +22,7 @@ type SidebarProps struct {
 	OnCountTasks  func(listID string) (int, error)
 	OnDeleteList  func(listID string) error
 	ActiveWSID    *ui.Signal[string]
+	RenderTags    func()
 }
 
 var (
@@ -190,20 +191,24 @@ func RenderSidebarSections(p SidebarProps) {
 		})
 	})
 
-	// 3. TAGS preview (read-only pada Fase 2)
-	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		ui.Text("TAGS").Style(sectionHeaderStyle)
-		ui.Show(func() bool { return len(p.Tags.Get()) == 0 }, func() {
-			ui.Text("Belum ada tag — hadir di Fase 3").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-		}, func() {
-			ui.For(p.Tags, func(tg TagSummary) string { return tg.ID }, func(tg TagSummary) {
-				ui.Row().Style(s.Gap(6), s.Padding(2, 6), s.Align(s.Center)).Children(func() {
-					ui.Box().Style(s.Of(s.Width(8), s.Height(8), s.Radius(99)), s.Background(parseHexOrDefault(tg.Color)))
-					ui.Text("#" + tg.Name).Style(s.FontSize(12), s.TextColor(s.Palette.Text))
+	// 3. TAGS (didelegasikan ke internal/tag jika RenderTags disediakan)
+	if p.RenderTags != nil {
+		p.RenderTags()
+	} else {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+			ui.Text("TAGS").Style(sectionHeaderStyle)
+			ui.Show(func() bool { return len(p.Tags.Get()) == 0 }, func() {
+				ui.Text("Belum ada tag — hadir di Fase 3").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			}, func() {
+				ui.For(p.Tags, func(tg TagSummary) string { return tg.ID }, func(tg TagSummary) {
+					ui.Row().Style(s.Gap(6), s.Padding(2, 6), s.Align(s.Center)).Children(func() {
+						ui.Box().Style(s.Of(s.Width(8), s.Height(8), s.Radius(99)), s.Background(parseHexOrDefault(tg.Color)))
+						ui.Text("#" + tg.Name).Style(s.FontSize(12), s.TextColor(s.Palette.Text))
+					})
 				})
 			})
 		})
-	})
+	}
 
 	// Modal Buat / Edit List
 	ui.Dialog(formOpen, func(panel ui.Element) {
