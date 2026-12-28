@@ -9,6 +9,7 @@ import (
 
 	"dokeenly-app/internal/list"
 	"dokeenly-app/internal/sqlite"
+	"dokeenly-app/internal/task"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
@@ -25,7 +26,6 @@ func TestShellViewWide(t *testing.T) {
 		}
 	}
 
-	// Uji toggle tema Light/Dark.
 	before, after := "Gelap", "Terang"
 	if !tt.HasText(before) {
 		before, after = "Terang", "Gelap"
@@ -111,13 +111,10 @@ func TestPhase2EndToEndWorkspaceIsolationAndGlobalToday(t *testing.T) {
 	defer db.Close()
 
 	a := newApp(db)
-
-	// Workspace default "Pribadi" otomatis tersedia.
 	if len(a.workspaces.Peek()) != 1 || a.workspaces.Peek()[0].Name != "Pribadi" {
 		t.Fatalf("expected workspace default Pribadi, got %+v", a.workspaces.Peek())
 	}
 
-	// Buat workspace "Kuliah" & List kustom di dalamnya.
 	kuliah, err := a.wsSvc.Create(ctx, struct {
 		Name  string
 		Icon  string
@@ -135,7 +132,6 @@ func TestPhase2EndToEndWorkspaceIsolationAndGlobalToday(t *testing.T) {
 		t.Fatalf("gagal buat list Skripsi: %v", err)
 	}
 
-	// Seed 1 task due today di Kuliah & 1 task due today di Pribadi.
 	today := time.Now().Format("2006-01-02")
 	now := time.Now().UTC().Format(time.RFC3339)
 	rank, _ := fracdex.KeyBetween("", "")
@@ -162,12 +158,10 @@ func TestPhase2EndToEndWorkspaceIsolationAndGlobalToday(t *testing.T) {
 	a.reloadWorkspaceData(ctx)
 	tt := ui.NewTester(a.view, 1200, 760)
 
-	// Saat Pribadi aktif, task "Revisi Bab 3" milik Kuliah tidak boleh bocor.
 	if tt.HasText("Revisi Bab 3") {
 		t.Errorf("task workspace Kuliah bocor ke workspace Pribadi")
 	}
 
-	// Klik "Hari Ini (Semua)" -> kedua task dari kedua workspace muncul bersama label workspace.
 	if err := tt.Click("Hari Ini (Semua)"); err != nil {
 		t.Fatalf("gagal klik Hari Ini (Semua): %v", err)
 	}
@@ -177,7 +171,6 @@ func TestPhase2EndToEndWorkspaceIsolationAndGlobalToday(t *testing.T) {
 		}
 	}
 
-	// Uji collapse sidebar & persistensi setting.
 	if err := tt.Click("«"); err != nil {
 		t.Fatalf("gagal klik collapse sidebar: %v", err)
 	}
@@ -186,6 +179,94 @@ func TestPhase2EndToEndWorkspaceIsolationAndGlobalToday(t *testing.T) {
 	}
 	if persisted, _ := a.settings.GetSidebarCollapsed(ctx); !persisted {
 		t.Errorf("sidebar_collapsed harus tersimpan ke app_settings")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("signals read outside any binding: %v", u)
+	}
+	if st := tt.StaticEffects(); len(st) > 0 {
+		t.Errorf("static effects detected: %v", st)
+	}
+}
+
+func TestPhase3EndToEndInlineAddTagFilterTrashAndSafeMarkdown(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "e2e_phase3.db")
+
+	db, err := sqlite.OpenAndMigrate(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenAndMigrate gagal: %v", err)
+	}
+	defer db.Close()
+
+	a := newApp(db)
+	wsID := a.activeWSID.Peek()
+	inboxID := a.defaultListID()
+
+	// Uji AC-008: inline add dengan #tag.
+	if err := a.handleQuickAdd("Kumpul makalah #uts #prioritas", inboxID, task.PriorityHigh, nil, nil); err != nil {
+		t.Fatalf("handleQuickAdd gagal: %v", err)
+	}
+	if err := a.handleQuickAdd("Belanja mingguan #uts", inboxID, task.PriorityNone, nil, nil); err != nil {
+		t.Fatalf("handleQuickAdd kedua gagal: %v", err)
+	}
+
+	tt := ui.NewTester(a.view, 1200, 760)
+	if !tt.HasText("Kumpul makalah") || !tt.HasText("#uts") || !tt.HasText("#prioritas") {
+		t.Fatalf("task & tag hasil inline add harus tampil, texts=%q", tt.Texts())
+	}
+
+	// Klik tag filter #uts dan #prioritas -> mode AND default menampilkan hanya "Kumpul makalah".
+	tgs, _ := a.tagSvc.ListByWorkspace(ctx, wsID)
+	if len(tgs) != 2 {
+		t.Fatalf("expected 2 tags, got %d", len(tgs))
+	}
+	a.toggleTagFilter(tgs[0].ID)
+	a.toggleTagFilter(tgs[1].ID)
+	tt.Advance(0)
+	if len(a.tasks.Peek()) != 1 || a.tasks.Peek()[0].Title != "Kumpul makalah" {
+		t.Fatalf("filter AND harus menghasilkan hanya Kumpul makalah, got=%+v", a.tasks.Peek())
+	}
+
+	// Toggle ke OR -> kedua task tampil.
+	if err := tt.Click("OR"); err != nil {
+		t.Fatalf("gagal klik tombol OR: %v", err)
+	}
+	if len(a.tasks.Peek()) != 2 {
+		t.Fatalf("filter OR harus menghasilkan 2 task, got=%d", len(a.tasks.Peek()))
+	}
+
+	// Uji soft delete -> Trash -> Restore.
+	targetID := a.tasks.Peek()[0].ID
+	if err := a.taskSvc.SoftDelete(ctx, wsID, targetID); err != nil {
+		t.Fatalf("SoftDelete gagal: %v", err)
+	}
+	a.reloadWorkspaceData(ctx)
+	if a.trashCount.Peek() != 1 {
+		t.Fatalf("trashCount harus 1, got %d", a.trashCount.Peek())
+	}
+	if err := a.taskSvc.Restore(ctx, wsID, targetID); err != nil {
+		t.Fatalf("Restore gagal: %v", err)
+	}
+	a.reloadWorkspaceData(ctx)
+	if a.trashCount.Peek() != 0 {
+		t.Fatalf("trashCount harus 0 setelah restore, got %d", a.trashCount.Peek())
+	}
+
+	// Uji kebijakan link Markdown aman (AC-013).
+	var blocked []string
+	opts := task.SafeMarkdownOptions(func(u string) { blocked = append(blocked, u) })
+	if opts.OnLink("https://example.com") {
+		t.Errorf("https harus diizinkan (return false)")
+	}
+	if opts.OnLink("http://example.com") {
+		t.Errorf("http harus diizinkan (return false)")
+	}
+	if !opts.OnLink("javascript:alert(1)") || !opts.OnLink("file:///etc/passwd") {
+		t.Errorf("skema berbahaya javascript:/file: wajib diblokir (return true)")
+	}
+	if len(blocked) != 2 {
+		t.Errorf("expected 2 blocked callbacks, got %v", blocked)
 	}
 
 	if u := tt.Untracked(); len(u) > 0 {

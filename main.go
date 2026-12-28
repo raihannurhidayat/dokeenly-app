@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"dokeenly-app/internal/list"
 	"dokeenly-app/internal/settings"
 	"dokeenly-app/internal/sqlite"
+	"dokeenly-app/internal/tag"
+	"dokeenly-app/internal/task"
 	"dokeenly-app/internal/theme"
 	"dokeenly-app/internal/workspace"
 
@@ -24,16 +27,30 @@ type app struct {
 	settings *settings.Service
 	wsSvc    *workspace.Service
 	listSvc  *list.Service
+	tagSvc   *tag.Service
+	taskSvc  *task.Service
 
 	workspaces       *ui.Signal[[]workspace.Workspace]
 	activeWSID       *ui.Signal[string]
 	dueBadges        *ui.Signal[map[string]int]
 	smartCounts      *ui.Signal[list.SmartCounts]
 	customLists      *ui.Signal[[]list.ListWithCount]
-	tags             *ui.Signal[[]list.TagSummary]
-	tasks            *ui.Signal[[]list.TaskSummary]
+	allLists         *ui.Signal[[]list.ListWithCount]
+	tags             *ui.Signal[[]tag.TagWithCount]
+	tasks            *ui.Signal[[]task.TaskItem]
+	trashItems       *ui.Signal[[]task.TaskItem]
+	trashCount       *ui.Signal[int]
 	selectedSmart    *ui.Signal[list.SmartListKind]
 	selectedListID   *ui.Signal[string]
+	selectedTagIDs   *ui.Signal[[]string]
+	tagFilterMode    *ui.Signal[tag.FilterMode]
+	selectedTaskID   *ui.Signal[string]
+	selectedTask     *ui.Signal[*task.TaskItem]
+	subtasks         *ui.Signal[[]task.Subtask]
+	showTrash        *ui.Signal[bool]
+	searchQuery      *ui.Signal[string]
+	searchAllWS      *ui.Signal[bool]
+	quickAddOpen     *ui.Signal[bool]
 	themeMode        *ui.Signal[settings.ThemeMode]
 	sidebarCollapsed *ui.Signal[bool]
 	settingsOpen     *ui.Signal[bool]
@@ -44,11 +61,15 @@ func newApp(db *sqlite.DB) *app {
 		settingsSvc *settings.Service
 		wsSvc       *workspace.Service
 		listSvc     *list.Service
+		tagSvc      *tag.Service
+		taskSvc     *task.Service
 	)
 	if db != nil {
 		settingsSvc = settings.NewService(sqlite.NewSettingsStore(db))
 		wsSvc = workspace.NewService(sqlite.NewWorkspaceStore(db))
 		listSvc = list.NewService(sqlite.NewListStore(db))
+		tagSvc = tag.NewService(sqlite.NewTagStore(db))
+		taskSvc = task.NewService(sqlite.NewTaskStore(db))
 	}
 
 	a := &app{
@@ -56,15 +77,29 @@ func newApp(db *sqlite.DB) *app {
 		settings:         settingsSvc,
 		wsSvc:            wsSvc,
 		listSvc:          listSvc,
+		tagSvc:           tagSvc,
+		taskSvc:          taskSvc,
 		workspaces:       ui.NewSignalFunc([]workspace.Workspace(nil), nil),
 		activeWSID:       ui.NewSignal(""),
 		dueBadges:        ui.NewSignalFunc(map[string]int{}, nil),
 		smartCounts:      ui.NewSignal(list.SmartCounts{}),
 		customLists:      ui.NewSignalFunc([]list.ListWithCount(nil), nil),
-		tags:             ui.NewSignalFunc([]list.TagSummary(nil), nil),
-		tasks:            ui.NewSignalFunc([]list.TaskSummary(nil), nil),
+		allLists:         ui.NewSignalFunc([]list.ListWithCount(nil), nil),
+		tags:             ui.NewSignalFunc([]tag.TagWithCount(nil), nil),
+		tasks:            ui.NewSignalFunc([]task.TaskItem(nil), nil),
+		trashItems:       ui.NewSignalFunc([]task.TaskItem(nil), nil),
+		trashCount:       ui.NewSignal(0),
 		selectedSmart:    ui.NewSignal(list.SmartInbox),
 		selectedListID:   ui.NewSignal(""),
+		selectedTagIDs:   ui.NewSignalFunc([]string(nil), slices.Equal[[]string]),
+		tagFilterMode:    ui.NewSignal(tag.FilterAND),
+		selectedTaskID:   ui.NewSignal(""),
+		selectedTask:     ui.NewSignalFunc((*task.TaskItem)(nil), nil),
+		subtasks:         ui.NewSignalFunc([]task.Subtask(nil), nil),
+		showTrash:        ui.NewSignal(false),
+		searchQuery:      ui.NewSignal(""),
+		searchAllWS:      ui.NewSignal(false),
+		quickAddOpen:     ui.NewSignal(false),
 		themeMode:        ui.NewSignal(settings.ThemeSystem),
 		sidebarCollapsed: ui.NewSignal(false),
 		settingsOpen:     ui.NewSignal(false),
@@ -83,6 +118,9 @@ func (a *app) bootstrap(ctx context.Context) {
 	}
 	if collapsed, err := a.settings.GetSidebarCollapsed(ctx); err == nil {
 		a.sidebarCollapsed.Set(collapsed)
+	}
+	if fm, err := a.settings.GetTagFilterMode(ctx); err == nil {
+		a.tagFilterMode.Set(tag.FilterMode(fm))
 	}
 
 	defWS, err := a.wsSvc.EnsureDefaultWorkspace(ctx)
@@ -129,6 +167,7 @@ func (a *app) reloadWorkspaceData(ctx context.Context) {
 		a.smartCounts.Set(counts)
 	}
 	if allLists, err := a.listSvc.ListByWorkspace(ctx, wsID); err == nil {
+		a.allLists.Set(allLists)
 		custom := make([]list.ListWithCount, 0, len(allLists))
 		for _, item := range allLists {
 			if !item.IsInbox {
@@ -137,26 +176,78 @@ func (a *app) reloadWorkspaceData(ctx context.Context) {
 		}
 		a.customLists.Set(custom)
 	}
-	if tgs, err := a.listSvc.ListTagSummariesByWorkspace(ctx, wsID); err == nil {
-		a.tags.Set(tgs)
+	if a.tagSvc != nil {
+		if tgs, err := a.tagSvc.ListByWorkspace(ctx, wsID); err == nil {
+			a.tags.Set(tgs)
+		}
+	}
+	if a.taskSvc != nil {
+		if cnt, err := a.taskSvc.CountTrash(ctx, wsID); err == nil {
+			a.trashCount.Set(cnt)
+		}
+		if a.showTrash.Peek() {
+			if items, err := a.taskSvc.ListTrash(ctx, wsID); err == nil {
+				a.trashItems.Set(items)
+			}
+		}
 	}
 	a.reloadTasks(ctx)
+	a.reloadSelectedTask(ctx)
 }
 
 func (a *app) reloadTasks(ctx context.Context) {
-	if a.listSvc == nil {
+	if a.taskSvc == nil {
 		return
 	}
 	today := time.Now().Format("2006-01-02")
-	filter := list.TaskViewFilter{
-		WorkspaceID: a.activeWSID.Peek(),
-		ListID:      a.selectedListID.Peek(),
-		Smart:       a.selectedSmart.Peek(),
-		TodayISO:    today,
+	q := task.ListQuery{
+		WorkspaceID:         a.activeWSID.Peek(),
+		ListID:              a.selectedListID.Peek(),
+		Smart:               task.SmartView(a.selectedSmart.Peek()),
+		TagIDs:              a.selectedTagIDs.Peek(),
+		TagFilterMode:       task.FilterMode(a.tagFilterMode.Peek()),
+		SearchQuery:         a.searchQuery.Peek(),
+		SearchAllWorkspaces: a.searchAllWS.Peek(),
+		TodayISO:            today,
 	}
-	if tasks, err := a.listSvc.ListTasksForView(ctx, filter); err == nil {
-		a.tasks.Set(tasks)
+	if items, err := a.taskSvc.ListItems(ctx, q); err == nil {
+		a.tasks.Set(items)
 	}
+}
+
+func (a *app) reloadSelectedTask(ctx context.Context) {
+	id := a.selectedTaskID.Peek()
+	if id == "" || a.taskSvc == nil {
+		a.selectedTask.Set(nil)
+		a.subtasks.Set(nil)
+		return
+	}
+	item, err := a.taskSvc.GetByID(ctx, a.activeWSID.Peek(), id)
+	if err != nil || item.DeletedAt != nil {
+		a.selectedTaskID.Set("")
+		a.selectedTask.Set(nil)
+		a.subtasks.Set(nil)
+		return
+	}
+	a.selectedTask.Set(&item)
+	if subs, err := a.taskSvc.ListSubtasks(ctx, item.ID); err == nil {
+		a.subtasks.Set(subs)
+	}
+}
+
+func (a *app) defaultListID() string {
+	if id := a.selectedListID.Peek(); id != "" {
+		return id
+	}
+	for _, l := range a.allLists.Peek() {
+		if l.IsInbox {
+			return l.ID
+		}
+	}
+	if all := a.allLists.Peek(); len(all) > 0 {
+		return all[0].ID
+	}
+	return ""
 }
 
 func (a *app) applyThemeMode(c *ui.Context, mode settings.ThemeMode) {
@@ -194,10 +285,54 @@ func (a *app) selectWorkspace(id string) {
 	a.activeWSID.Set(id)
 	a.selectedSmart.Set(list.SmartInbox)
 	a.selectedListID.Set("")
+	a.selectedTagIDs.Set(nil)
+	a.selectedTaskID.Set("")
+	a.selectedTask.Set(nil)
+	a.subtasks.Set(nil)
+	a.showTrash.Set(false)
 	if a.settings != nil {
 		_ = a.settings.SetLastWorkspaceID(context.Background(), id)
 	}
 	a.reloadWorkspaceData(context.Background())
+}
+
+func (a *app) toggleTagFilter(tagID string) {
+	cur := slices.Clone(a.selectedTagIDs.Peek())
+	if idx := slices.Index(cur, tagID); idx >= 0 {
+		cur = append(cur[:idx], cur[idx+1:]...)
+	} else {
+		cur = append(cur, tagID)
+	}
+	a.showTrash.Set(false)
+	a.selectedTagIDs.Set(cur)
+	a.reloadTasks(context.Background())
+}
+
+func (a *app) handleQuickAdd(rawTitle, listID string, priority task.Priority, dueDate *string, extraTags []string) error {
+	cleanTitle, inlineTags := tag.ParseInlineHashtags(rawTitle)
+	allNames := append(inlineTags, extraTags...)
+	var tagIDs []string
+	if len(allNames) > 0 && a.tagSvc != nil {
+		ensured, err := a.tagSvc.EnsureTagsByName(context.Background(), a.activeWSID.Peek(), allNames)
+		if err != nil {
+			return err
+		}
+		for _, tg := range ensured {
+			tagIDs = append(tagIDs, tg.ID)
+		}
+	}
+	if _, err := a.taskSvc.Create(context.Background(), task.CreateInput{
+		WorkspaceID: a.activeWSID.Peek(),
+		ListID:      listID,
+		Title:       cleanTitle,
+		Priority:    priority,
+		DueDate:     dueDate,
+		TagIDs:      tagIDs,
+	}); err != nil {
+		return err
+	}
+	a.reloadWorkspaceData(context.Background())
+	return nil
 }
 
 func (a *app) view() {
@@ -206,7 +341,65 @@ func (a *app) view() {
 	a.applyThemeMode(c, a.themeMode.Peek())
 	size := c.Size()
 
-	activeTitle := ui.NewMemo(func() string {
+	// Shortcut keyboard produktivitas dasar: Ctrl/Cmd+N (Quick Add) & Esc (tutup Detail Pane).
+	ui.Shortcut(ui.Cmd, ui.KeyN, func() {
+		if !a.showTrash.Peek() && a.taskSvc != nil {
+			a.quickAddOpen.Set(true)
+		}
+	})
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if a.selectedTaskID.Peek() != "" {
+			a.selectedTaskID.Set("")
+			a.selectedTask.Set(nil)
+			a.subtasks.Set(nil)
+		}
+	})
+
+	listOptsSig := ui.NewSignalFunc([]task.ListOption(nil), nil)
+	tagOptsSig := ui.NewSignalFunc([]task.TagOption(nil), nil)
+	ui.Watch(func() string {
+		all := a.allLists.Get()
+		var b strings.Builder
+		for _, l := range all {
+			b.WriteString(l.ID + ":" + l.Name + "|")
+		}
+		return b.String()
+	}, func(_, _ string) {
+		all := a.allLists.Peek()
+		out := make([]task.ListOption, 0, len(all))
+		for _, l := range all {
+			out = append(out, task.ListOption{ID: l.ID, Name: l.Name, IsInbox: l.IsInbox})
+		}
+		listOptsSig.Set(out)
+	})
+	ui.Watch(func() string {
+		all := a.tags.Get()
+		var b strings.Builder
+		for _, tg := range all {
+			b.WriteString(tg.ID + ":" + tg.Name + ":" + tg.Color + "|")
+		}
+		return b.String()
+	}, func(_, _ string) {
+		all := a.tags.Peek()
+		out := make([]task.TagOption, 0, len(all))
+		for _, tg := range all {
+			out = append(out, task.TagOption{ID: tg.ID, Name: tg.Name, Color: tg.Color})
+		}
+		tagOptsSig.Set(out)
+	})
+
+	emptyTagSummaries := ui.NewSignalFunc([]list.TagSummary(nil), nil)
+
+	activeTitle := func() string {
+		if a.showTrash.Get() {
+			return "Sampah"
+		}
+		if len(a.selectedTagIDs.Get()) > 0 {
+			return "Filter Tag"
+		}
+		if strings.TrimSpace(a.searchQuery.Get()) != "" && a.searchAllWS.Get() {
+			return "Hasil Pencarian (Semua Workspace)"
+		}
 		switch a.selectedSmart.Get() {
 		case list.SmartInbox:
 			return "Inbox"
@@ -224,9 +417,15 @@ func (a *app) view() {
 			}
 		}
 		return "Inbox"
-	})
+	}
 
-	activeViewSubtitle := ui.NewMemo(func() string {
+	activeViewSubtitle := func() string {
+		if a.showTrash.Get() {
+			return "Pulihkan task ke List/section asalnya atau hapus permanen"
+		}
+		if len(a.selectedTagIDs.Get()) > 0 {
+			return fmt.Sprintf("Menampilkan task lintas List dalam workspace aktif (mode %s)", strings.ToUpper(string(a.tagFilterMode.Get())))
+		}
 		if a.selectedSmart.Get() == list.SmartGlobalToday {
 			return "Menampilkan tugas jatuh tempo atau terlambat dari seluruh workspace aktif"
 		}
@@ -245,9 +444,9 @@ func (a *app) view() {
 			}
 		}
 		return fmt.Sprintf("Workspace %s · Tampilan List", wsName)
-	})
+	}
 
-	ui.Row().Style(theme.Shell).Children(func() {
+	ui.Row().Style(theme.Shell, s.Position(s.Relative)).Children(func() {
 		// Kolom 1: Sidebar (dapat dilipat ke rail ringkas)
 		ui.Show(func() bool { return !a.sidebarCollapsed.Get() }, func() {
 			ui.Column().Style(theme.Sidebar).Children(func() {
@@ -265,6 +464,8 @@ func (a *app) view() {
 						a.activeWSID.Set(ws.ID)
 						a.selectedSmart.Set(list.SmartInbox)
 						a.selectedListID.Set("")
+						a.selectedTagIDs.Set(nil)
+						a.showTrash.Set(false)
 						if a.settings != nil {
 							_ = a.settings.SetLastWorkspaceID(context.Background(), ws.ID)
 						}
@@ -297,6 +498,7 @@ func (a *app) view() {
 							a.activeWSID.Set(fallbackID)
 							a.selectedSmart.Set(list.SmartInbox)
 							a.selectedListID.Set("")
+							a.selectedTagIDs.Set(nil)
 							if a.settings != nil {
 								_ = a.settings.SetLastWorkspaceID(context.Background(), fallbackID)
 							}
@@ -310,16 +512,20 @@ func (a *app) view() {
 				list.RenderSidebarSections(list.SidebarProps{
 					SmartCounts:   a.smartCounts,
 					CustomLists:   a.customLists,
-					Tags:          a.tags,
+					Tags:          emptyTagSummaries,
 					SelectedSmart: a.selectedSmart,
 					SelectedList:  a.selectedListID,
 					ActiveWSID:    a.activeWSID,
 					OnSelectSmart: func(kind list.SmartListKind) {
+						a.showTrash.Set(false)
+						a.selectedTagIDs.Set(nil)
 						a.selectedSmart.Set(kind)
 						a.selectedListID.Set("")
 						a.reloadTasks(context.Background())
 					},
 					OnSelectList: func(listID string) {
+						a.showTrash.Set(false)
+						a.selectedTagIDs.Set(nil)
 						a.selectedSmart.Set(list.SmartNone)
 						a.selectedListID.Set(listID)
 						a.reloadTasks(context.Background())
@@ -329,6 +535,8 @@ func (a *app) view() {
 						if err != nil {
 							return err
 						}
+						a.showTrash.Set(false)
+						a.selectedTagIDs.Set(nil)
 						a.selectedSmart.Set(list.SmartNone)
 						a.selectedListID.Set(created.ID)
 						a.reloadWorkspaceData(context.Background())
@@ -362,10 +570,52 @@ func (a *app) view() {
 						a.reloadWorkspaceData(context.Background())
 						return nil
 					},
+					RenderTags: func() {
+						tag.RenderSidebarTags(tag.SidebarProps{
+							Tags:           a.tags,
+							SelectedTagIDs: a.selectedTagIDs,
+							OnToggleTag:    a.toggleTagFilter,
+							OnCreate: func(name, color string) error {
+								if _, err := a.tagSvc.Create(context.Background(), a.activeWSID.Peek(), name, color); err != nil {
+									return err
+								}
+								a.reloadWorkspaceData(context.Background())
+								return nil
+							},
+							OnUpdate: func(tagID, name, color string) error {
+								if _, err := a.tagSvc.Update(context.Background(), a.activeWSID.Peek(), tagID, name, color); err != nil {
+									return err
+								}
+								a.reloadWorkspaceData(context.Background())
+								return nil
+							},
+							OnDelete: func(tagID string) error {
+								if err := a.tagSvc.Delete(context.Background(), a.activeWSID.Peek(), tagID); err != nil {
+									return err
+								}
+								cur := slices.Clone(a.selectedTagIDs.Peek())
+								if idx := slices.Index(cur, tagID); idx >= 0 {
+									cur = append(cur[:idx], cur[idx+1:]...)
+									a.selectedTagIDs.Set(cur)
+								}
+								a.reloadWorkspaceData(context.Background())
+								return nil
+							},
+						})
+					},
 				})
 
-				// Footer Sidebar: Pomodoro/Fokus, Pengaturan, Toggle Tema
+				// Footer Sidebar: Sampah, Pomodoro/Fokus, Pengaturan, Toggle Tema
 				ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.Padding(8, 0, 0, 0), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border)).Children(func() {
+					ui.Button(func() string {
+						return fmt.Sprintf("Sampah (%d)", a.trashCount.Get())
+					}).Style(s.Width(s.Fill)).OnClick(func() {
+						a.showTrash.Set(true)
+						a.selectedTagIDs.Set(nil)
+						a.selectedTaskID.Set("")
+						a.selectedTask.Set(nil)
+						a.reloadWorkspaceData(context.Background())
+					})
 					ui.Button("Pomodoro / Fokus").Style(s.Width(s.Fill)).OnClick(func() {
 						ui.Current().AddToast(ui.Toast{
 							Title:       "Pomodoro & Focus Engine",
@@ -393,7 +643,6 @@ func (a *app) view() {
 				})
 			})
 		}, func() {
-			// Rail ringkas saat sidebar terlipat
 			ui.Column().Style(s.Of(
 				s.Width(48),
 				s.NoShrink(true),
@@ -409,51 +658,195 @@ func (a *app) view() {
 			})
 		})
 
-		// Kolom 2: Area Utama (Pratinjau Smart List / List aktif)
-		ui.Column().Style(theme.MainPane).Children(func() {
-			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text(activeTitle).Style(theme.PageTitle)
-				ui.Text(activeViewSubtitle).Style(theme.Muted)
-			})
-
-			ui.Show(func() bool { return len(a.tasks.Get()) == 0 }, func() {
-				ui.Column().Style(theme.Card).Children(func() {
-					ui.Text("Belum ada tugas di tampilan ini").Style(theme.Body, s.FontWeight(s.Bold))
-					ui.Text("Tambah, edit, dan kelola tugas serta Kanban kustom akan hadir di Fase 3–4.").Style(theme.Muted)
+		// Kolom 2: Area Utama (Task CRUD, Multi-Tag AND/OR, Search, Trash)
+		task.RenderTaskArea(task.AreaProps{
+			Tasks:          a.tasks,
+			TrashItems:     a.trashItems,
+			SelectedTaskID: a.selectedTaskID,
+			ShowTrash:      a.showTrash,
+			SearchQuery:    a.searchQuery,
+			SearchAllWS:    a.searchAllWS,
+			QuickAddOpen:   a.quickAddOpen,
+			ListOptions:    listOptsSig,
+			TagOptions:     tagOptsSig,
+			HeaderTitle:    activeTitle,
+			HeaderSubtitle: activeViewSubtitle,
+			ShowWSBadge: func() bool {
+				return a.selectedSmart.Get() == list.SmartGlobalToday
+			},
+			DefaultListID: a.defaultListID,
+			TodayISO:      func() string { return time.Now().Format("2006-01-02") },
+			RenderFilterBar: func() {
+				tag.RenderFilterBar(tag.FilterBarProps{
+					Tags:           a.tags,
+					SelectedTagIDs: a.selectedTagIDs,
+					FilterMode:     a.tagFilterMode,
+					OnToggleTag:    a.toggleTagFilter,
+					OnSetMode: func(mode tag.FilterMode) {
+						a.tagFilterMode.Set(mode)
+						if a.settings != nil {
+							_ = a.settings.SetTagFilterMode(context.Background(), settings.TagFilterMode(mode))
+						}
+						a.reloadTasks(context.Background())
+					},
+					OnReset: func() {
+						a.selectedTagIDs.Set(nil)
+						a.reloadTasks(context.Background())
+					},
 				})
-			}, func() {
-				ui.Box().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-					ui.List(a.tasks, func(t list.TaskSummary) string { return t.ID }, func(t list.TaskSummary, _ ui.ListRow) {
-						ui.Row().Style(theme.Card, s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-							ui.Text(t.Title).Style(s.Grow(1), theme.Body)
-							ui.Show(func() bool { return a.selectedSmart.Get() == list.SmartGlobalToday }, func() {
-								ui.Text(t.WorkspaceName).Style(
-									s.Padding(2, 8),
-									s.Radius(99),
-									s.FontSize(11),
-									s.FontWeight(s.Bold),
-									s.Background(parseHexColor(t.WorkspaceColor)),
-									s.TextColor(s.RGB(255, 255, 255)),
-								)
-							}, nil)
-							if t.DueDate != nil {
-								ui.Text(*t.DueDate).Style(theme.Muted)
-							}
-						})
-					})
-				})
-			})
+			},
+			OnSelectTask: func(taskID string) {
+				a.selectedTaskID.Set(taskID)
+				a.reloadSelectedTask(context.Background())
+			},
+			OnQuickAdd: a.handleQuickAdd,
+			OnToggleComplete: func(taskID string, completed bool) (task.CompletionSnapshot, error) {
+				snap, err := a.taskSvc.SetCompleted(context.Background(), a.activeWSID.Peek(), taskID, completed)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return snap, err
+			},
+			OnUndoComplete: func(snap task.CompletionSnapshot) error {
+				err := a.taskSvc.RestoreCompletion(context.Background(), a.activeWSID.Peek(), snap)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return err
+			},
+			OnSoftDelete: func(taskID string) error {
+				err := a.taskSvc.SoftDelete(context.Background(), a.activeWSID.Peek(), taskID)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return err
+			},
+			OnRestore: func(taskID string) error {
+				err := a.taskSvc.Restore(context.Background(), a.activeWSID.Peek(), taskID)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return err
+			},
+			OnDeletePermanent: func(taskID string) error {
+				err := a.taskSvc.DeletePermanent(context.Background(), a.activeWSID.Peek(), taskID)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return err
+			},
+			OnEmptyTrash: func() error {
+				err := a.taskSvc.EmptyTrash(context.Background(), a.activeWSID.Peek())
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return err
+			},
+			OnSearchChange: func(_ string, _ bool) {
+				a.reloadTasks(context.Background())
+			},
 		})
 
-		// Kolom 3: Detail Pane (tampil saat lebar jendela >= 1024 DIP)
-		ui.Show(func() bool {
-			return size.Get().Width >= theme.BreakpointWide
-		}, func() {
-			ui.Column().Style(theme.DetailPane).Children(func() {
-				ui.Text("DETAIL TASK").Style(theme.SectionLabel)
-				ui.Text("Pilih task untuk melihat catatan Markdown, subtask, dan tag pada Fase 3.").Style(theme.Muted)
-			})
-		}, nil)
+		// Kolom 3: Detail Pane Responsif (kolom >= 1024 DIP / overlay drawer < 1024 DIP)
+		task.RenderDetailPane(task.DetailProps{
+			SelectedTask: a.selectedTask,
+			Subtasks:     a.subtasks,
+			ListOptions:  listOptsSig,
+			TagOptions:   tagOptsSig,
+			Wide:         func() bool { return size.Get().Width >= theme.BreakpointWide },
+			OnClose: func() {
+				a.selectedTaskID.Set("")
+				a.selectedTask.Set(nil)
+				a.subtasks.Set(nil)
+			},
+			OnSave: func(taskID string, patch task.UpdatePatch, tagNames []string) error {
+				var tagIDs []string
+				if len(tagNames) > 0 && a.tagSvc != nil {
+					ensured, err := a.tagSvc.EnsureTagsByName(context.Background(), a.activeWSID.Peek(), tagNames)
+					if err != nil {
+						return err
+					}
+					for _, tg := range ensured {
+						tagIDs = append(tagIDs, tg.ID)
+					}
+				}
+				patch.TagIDs = tagIDs
+				if _, err := a.taskSvc.Update(context.Background(), a.activeWSID.Peek(), taskID, patch); err != nil {
+					return err
+				}
+				a.reloadWorkspaceData(context.Background())
+				return nil
+			},
+			OnToggleComplete: func(taskID string, completed bool) (task.CompletionSnapshot, error) {
+				snap, err := a.taskSvc.SetCompleted(context.Background(), a.activeWSID.Peek(), taskID, completed)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return snap, err
+			},
+			OnUndoComplete: func(snap task.CompletionSnapshot) error {
+				err := a.taskSvc.RestoreCompletion(context.Background(), a.activeWSID.Peek(), snap)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return err
+			},
+			OnSoftDelete: func(taskID string) error {
+				err := a.taskSvc.SoftDelete(context.Background(), a.activeWSID.Peek(), taskID)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return err
+			},
+			OnRestore: func(taskID string) error {
+				err := a.taskSvc.Restore(context.Background(), a.activeWSID.Peek(), taskID)
+				if err == nil {
+					a.reloadWorkspaceData(context.Background())
+				}
+				return err
+			},
+			OnStartPomodoro: func(_, title string) {
+				ui.Current().AddToast(ui.Toast{
+					Title:       "Focus Engine hadir di Fase 5",
+					Description: fmt.Sprintf("Task %q siap ditautkan ke sesi Pomodoro.", title),
+				})
+			},
+			OnAddSubtask: func(taskID, title string) error {
+				if _, err := a.taskSvc.AddSubtask(context.Background(), taskID, title); err != nil {
+					return err
+				}
+				a.reloadWorkspaceData(context.Background())
+				return nil
+			},
+			OnToggleSubtask: func(st task.Subtask, completed bool) error {
+				if _, err := a.taskSvc.ToggleSubtask(context.Background(), st, completed); err != nil {
+					return err
+				}
+				a.reloadWorkspaceData(context.Background())
+				return nil
+			},
+			OnRenameSubtask: func(st task.Subtask, title string) error {
+				if _, err := a.taskSvc.RenameSubtask(context.Background(), st, title); err != nil {
+					return err
+				}
+				a.reloadWorkspaceData(context.Background())
+				return nil
+			},
+			OnReorderSubtask: func(taskID, subtaskID, prevRank, nextRank string) error {
+				if _, err := a.taskSvc.ReorderSubtask(context.Background(), taskID, subtaskID, prevRank, nextRank); err != nil {
+					return err
+				}
+				a.reloadWorkspaceData(context.Background())
+				return nil
+			},
+			OnDeleteSubtask: func(taskID, subtaskID string) error {
+				if err := a.taskSvc.DeleteSubtask(context.Background(), taskID, subtaskID); err != nil {
+					return err
+				}
+				a.reloadWorkspaceData(context.Background())
+				return nil
+			},
+		})
 	})
 
 	// Dialog Pengaturan Tema (Ikuti Sistem / Terang / Gelap)
@@ -485,14 +878,6 @@ func renderThemeChoice(label string, mode settings.ThemeMode, a *app) {
 		OnClick(func() {
 			a.setThemeMode(ui.Current(), mode)
 		})
-}
-
-func parseHexColor(raw string) s.Color {
-	c, err := s.ParseHex(raw)
-	if err != nil {
-		return s.RGB(37, 99, 235)
-	}
-	return c
 }
 
 func openDatabase() (*sqlite.DB, error) {

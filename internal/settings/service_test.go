@@ -70,4 +70,18 @@ func TestSettingsServiceValidationAndPersistence(t *testing.T) {
 	if got, _ := svc.GetLastWorkspaceID(ctx); got != "ws-123" {
 		t.Fatalf("last_active_workspace_id harus ws-123, got=%q", got)
 	}
+
+	// Tag filter mode default 'and', validasi & persistensi.
+	if got, err := svc.GetTagFilterMode(ctx); err != nil || got != TagFilterAND {
+		t.Fatalf("default tag_filter_mode harus 'and', got=%q err=%v", got, err)
+	}
+	if err := svc.SetTagFilterMode(ctx, TagFilterOR); err != nil {
+		t.Fatalf("SetTagFilterMode(or) gagal: %v", err)
+	}
+	if got, _ := svc.GetTagFilterMode(ctx); got != TagFilterOR {
+		t.Fatalf("tag_filter_mode harus 'or', got=%q", got)
+	}
+	if err := svc.SetTagFilterMode(ctx, TagFilterMode("xor")); !errors.Is(err, ErrInvalidTagFilterMode) {
+		t.Fatalf("expected ErrInvalidTagFilterMode, got=%v", err)
+	}
 }

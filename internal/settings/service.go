@@ -23,10 +23,22 @@ const (
 	keyThemeMode        = "theme_mode"
 	keySidebarCollapsed = "sidebar_collapsed"
 	keyLastWorkspaceID  = "last_active_workspace_id"
+	keyTagFilterMode    = "tag_filter_mode"
+)
+
+// TagFilterMode menentukan logika kombinasi filter multi-tag.
+type TagFilterMode string
+
+const (
+	TagFilterAND TagFilterMode = "and"
+	TagFilterOR  TagFilterMode = "or"
 )
 
 // ErrInvalidThemeMode dikembalikan saat nilai theme_mode berada di luar system/light/dark.
 var ErrInvalidThemeMode = errors.New("settings: mode tema harus 'system', 'light', atau 'dark'")
+
+// ErrInvalidTagFilterMode dikembalikan saat nilai tag_filter_mode berada di luar and/or.
+var ErrInvalidTagFilterMode = errors.New("settings: mode filter tag harus 'and' atau 'or'")
 
 // Repository adalah interface consumer-side untuk membaca/menyimpan pasangan key-JSON di app_settings.
 type Repository interface {
@@ -109,6 +121,30 @@ func (s *Service) GetLastWorkspaceID(ctx context.Context) (string, error) {
 // SetLastWorkspaceID menyimpan ID workspace aktif terakhir.
 func (s *Service) SetLastWorkspaceID(ctx context.Context, id string) error {
 	return s.setJSON(ctx, keyLastWorkspaceID, id)
+}
+
+// GetTagFilterMode membaca mode filter multi-tag terakhir (default TagFilterAND).
+func (s *Service) GetTagFilterMode(ctx context.Context) (TagFilterMode, error) {
+	raw, ok, err := s.repo.Get(ctx, keyTagFilterMode)
+	if err != nil || !ok || raw == "" {
+		return TagFilterAND, err
+	}
+	var mode TagFilterMode
+	if err := json.Unmarshal([]byte(raw), &mode); err != nil {
+		return TagFilterAND, fmt.Errorf("settings: gagal decode %s: %w", keyTagFilterMode, err)
+	}
+	if mode != TagFilterAND && mode != TagFilterOR {
+		return TagFilterAND, nil
+	}
+	return mode, nil
+}
+
+// SetTagFilterMode memvalidasi lalu menyimpan mode filter multi-tag ('and'/'or').
+func (s *Service) SetTagFilterMode(ctx context.Context, mode TagFilterMode) error {
+	if mode != TagFilterAND && mode != TagFilterOR {
+		return ErrInvalidTagFilterMode
+	}
+	return s.setJSON(ctx, keyTagFilterMode, mode)
 }
 
 func (s *Service) setJSON(ctx context.Context, key string, v any) error {
